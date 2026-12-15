@@ -205,8 +205,7 @@ def history(
     return [_scan_out(r) for r in q.limit(limit).all()]
 
 
-@router.get("/knowledge/{name}")
-def knowledge(name: str) -> dict:
+def _knowledge_lookup(name: str) -> dict:
     item = knowledge_for_prediction(name)
     if not item:
         # try loose lookup
@@ -216,3 +215,15 @@ def knowledge(name: str) -> dict:
     if not item:
         raise HTTPException(status_code=404, detail="No knowledge entry for this disease")
     return item
+
+
+@router.get("/knowledge")
+def knowledge_query(name: str = Query(..., description="Disease label or prediction key")) -> dict:
+    """Query-param form used by the web client: /knowledge?name=..."""
+    return _knowledge_lookup(name)
+
+
+@router.get("/knowledge/{name}")
+def knowledge(name: str) -> dict:
+    """Path form: /knowledge/tomato_leaf_mold."""
+    return _knowledge_lookup(name)
