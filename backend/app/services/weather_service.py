@@ -33,12 +33,15 @@ from app.utils.errors import ApiError
 log = logging.getLogger("agrios.weather")
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+METNO_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+METNO_SOURCE = "MET Norway (Open-Meteo unavailable)"
 REQUEST_TIMEOUT = 25.0
 SOURCE_LIVE = "Open-Meteo"
 SOURCE_CACHED = "Cached weather data (Open-Meteo unreachable)"
 SERVICE_UNAVAILABLE = (
-    "Weather service unavailable: Open-Meteo could not be reached and no cached "
-    "weather data exists for this farm yet. Try again later."
+    "Weather service unavailable: neither Open-Meteo nor the MET Norway fallback "
+    "could be reached, and no cached weather data exists for this farm yet. "
+    "Try again later."
 )
 
 # --- WMO weather interpretation codes --------------------------------------
@@ -195,6 +198,166 @@ class AlertsOut(BaseModel):
     source: str = SOURCE_LIVE
     is_live: bool = True
     fetched_at: dt.datetime
+
+
+# --- MET Norway fallback ----------------------------------------------------
+# Open-Meteo rate-limits whole egress IPs (shared on free hosts). MET Norway's
+# locationforecast is free, key-less and global, so it is used when Open-Meteo
+# fails. Values are real live data, labelled with the actual source.
+_SYMBOL_TEXT: dict[str, str] = {
+    "clearsky": "Clear sky",
+    "cloudy": "Cloudy",
+    "fair": "Fair",
+    "fog": "Fog",
+    "heavyrain": "Heavy rain",
+    "heavyrainandthunder": "Heavy rain and thunder",
+    "heavyrainshowers": "Heavy rain showers",
+    "lightrain": "Light rain",
+    "lightrainandthunder": "Light rain and thunder",
+    "lightrainshowers": "Light rain showers",
+    "lightsleet": "Light sleet",
+    "lightsnow": "Light snow",
+    "partlycloudy": "Partly cloudy",
+    "rain": "Rain",
+    "rainandthunder": "Rain and thunder",
+    "rainshowers": "Rain showers",
+    "sleet": "Sleet",
+    "snow": "Snow",
+    "snowshowers": "Snow showers",
+    "thunderstorm": "Thunderstorm",
+}
+
+
+def _symbol_text(code: Any) -> str:
+    base = str(code or "").split("_")[0]
+    return _SYMBOL_TEXT.get(base, str(code) if code else "Unknown conditions")
+
+
+def _metno_get(farm: Farm) -> list[dict[str, Any]]:
+    """Fetch the MET Norway timeseries (requires a descriptive User-Agent)."""
+    with httpx.Client(
+        timeout=REQUEST_TIMEOUT,
+        follow_redirects=True,
+        headers={"User-Agent": "AgriOS/1.0 (agrios-three.vercel.app)"},
+    ) as client:
+        response = client.get(
+            METNO_URL,
+            params={"lat": round(float(farm.latitude or 0), 4), "lon": round(float(farm.longitude or 0), 4)},
+        )
+        response.raise_for_status()
+        series = (response.json().get("properties") or {}).get("timeseries") or []
+    if not series:
+        raise ValueError("MET Norway returned no forecast data")
+    return series
+
+
+def _farm_timezone(farm: Farm) -> dt.timezone:
+    """Approximate the farm's timezone from its longitude (no tz database)."""
+    hours = max(-12, min(14, round(float(farm.longitude or 0) / 15)))
+    return dt.timezone(dt.timedelta(hours=hours))
+
+
+def _metno_entry(entry: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], Any]:
+    data = entry.get("data") or {}
+    details = (data.get("instant") or {}).get("details") or {}
+    step = data.get("next_1_hours") or data.get("next_6_hours") or {}
+    symbol = (step.get("summary") or {}).get("symbol_code")
+    return details, (step.get("details") or {}), symbol
+
+
+def _metno_current(farm: Farm) -> dict[str, Any]:
+    series = _metno_get(farm)
+    details, step_details, symbol = _metno_entry(series[0])
+    wind_ms = details.get("wind_speed")
+    return {
+        "farm_id": farm.id,
+        "latitude": farm.latitude,
+        "longitude": farm.longitude,
+        "location_label": _location_label(farm),
+        "temperature_c": _num(details.get("air_temperature")),
+        "feels_like_c": None,  # MET Norway compact has no apparent temperature
+        "humidity_percent": _num(details.get("relative_humidity")),
+        "rain_probability": None,
+        "precipitation_mm": _num(step_details.get("precipitation_amount")),
+        "wind_speed_kmh": _num(None if wind_ms is None else float(wind_ms) * 3.6),
+        "wind_direction": wind_direction_label(details.get("wind_from_direction")),
+        "pressure_hpa": _num(details.get("air_pressure_at_sea_level")),
+        "cloud_cover_percent": _num(details.get("cloud_area_fraction")),
+        "uv_index": None,
+        "weather_code": None,
+        "weather_description": _symbol_text(symbol),
+        "is_day": None,
+        "source": METNO_SOURCE,
+        "is_live": True,
+        "fetched_at": _iso_now().isoformat(timespec="seconds"),
+    }
+
+
+def _metno_forecast(farm: Farm, days: int) -> dict[str, Any]:
+    series = _metno_get(farm)
+    tz = _farm_timezone(farm)
+    buckets: dict[dt.date, dict[str, Any]] = {}
+    for entry in series:
+        try:
+            stamp = dt.datetime.fromisoformat(str(entry.get("time", "")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        day = stamp.astimezone(tz).date()
+        details, step_details, symbol = _metno_entry(entry)
+        temp = details.get("air_temperature")
+        bucket = buckets.setdefault(
+            day,
+            {"temps": [], "precip": 0.0, "wind": [], "humidity": [], "symbols": {}},
+        )
+        if temp is not None:
+            bucket["temps"].append(float(temp))
+        if step_details.get("precipitation_amount") is not None:
+            bucket["precip"] += float(step_details["precipitation_amount"])
+        if details.get("wind_speed") is not None:
+            bucket["wind"].append(float(details["wind_speed"]) * 3.6)
+        if details.get("relative_humidity") is not None:
+            bucket["humidity"].append(float(details["relative_humidity"]))
+        if symbol:
+            bucket["symbols"][symbol] = bucket["symbols"].get(symbol, 0) + 1
+
+    out_days: list[dict[str, Any]] = []
+    for day in sorted(buckets)[:days]:
+        b = buckets[day]
+        symbol = max(b["symbols"], key=b["symbols"].get) if b["symbols"] else None
+        out_days.append(
+            {
+                "date": day,
+                "temp_max_c": _num(max(b["temps"]) if b["temps"] else None),
+                "temp_min_c": _num(min(b["temps"]) if b["temps"] else None),
+                "rain_probability": None,
+                "precipitation_mm": _num(b["precip"]),
+                "wind_speed_kmh": _num(max(b["wind"]) if b["wind"] else None),
+                "humidity_percent": _num(
+                    sum(b["humidity"]) / len(b["humidity"]) if b["humidity"] else None
+                ),
+                "weather_code": None,
+                "description": _symbol_text(symbol),
+            }
+        )
+
+    total = round(sum(d["precipitation_mm"] or 0.0 for d in out_days), 1)
+    max_rain_day = None
+    if out_days:
+        wettest = max(out_days, key=lambda d: d["precipitation_mm"] or 0.0)
+        if (wettest["precipitation_mm"] or 0.0) > 0:
+            max_rain_day = wettest["date"]
+
+    return {
+        "farm_id": farm.id,
+        "latitude": farm.latitude,
+        "longitude": farm.longitude,
+        "days": out_days,
+        "total_precipitation_mm": total,
+        "max_rain_day": max_rain_day,
+        "source": METNO_SOURCE,
+        "is_live": True,
+        "fetched_at": _iso_now().isoformat(timespec="seconds"),
+    }
 
 
 # --- HTTP + cache primitives ----------------------------------------------
@@ -435,6 +598,12 @@ def get_current(db: Session, farm: Farm) -> CurrentWeatherOut:
         payload = _build_current(farm, data)
     except Exception as exc:
         log.warning("Open-Meteo current fetch failed for farm %s: %s", farm.id, exc)
+        try:
+            fallback = _metno_current(farm)
+            _cache_put(db, farm.id, "current", farm, fallback)
+            return CurrentWeatherOut.model_validate(fallback)
+        except Exception as metno_exc:
+            log.warning("MET Norway current fallback failed for farm %s: %s", farm.id, metno_exc)
         if cached is not None:
             stale = dict(cached.payload)
             stale["is_live"] = False
@@ -550,6 +719,12 @@ def get_forecast(db: Session, farm: Farm, days: int = 7) -> ForecastOut:
         payload = _build_forecast(farm, data, days)
     except Exception as exc:
         log.warning("Open-Meteo forecast fetch failed for farm %s: %s", farm.id, exc)
+        try:
+            fallback = _metno_forecast(farm, days)
+            _cache_put(db, farm.id, "forecast", farm, fallback)
+            return ForecastOut.model_validate(fallback)
+        except Exception as metno_exc:
+            log.warning("MET Norway forecast fallback failed for farm %s: %s", farm.id, metno_exc)
         if cached is not None:
             stale = dict(cached.payload)
             stale["is_live"] = False
