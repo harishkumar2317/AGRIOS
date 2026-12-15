@@ -1,0 +1,16 @@
+{
+  "name": "agrios",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AgriOS - Autonomous AI Operating System for Farmers (frontend + tooling)",
+  "scripts": {
+    "dev": "concurrently -n web -c green \"npm --prefix frontend run dev\"",
+    "build": "npm --prefix frontend run build",
+    "start": "npm --prefix frontend run start",
+    "typecheck": "npm --prefix frontend run typecheck",
+    "lint": "npm --prefix frontend run lint"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
