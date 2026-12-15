@@ -21,9 +21,8 @@ from app.models.entities import Crop, Farm, FertilizerPlan
 router = APIRouter(prefix='/fertilizer')
 
 SOURCE = (
-    "TNAU Agritech Portal crop production guides (agritech.tnau.ac.in) and "
-    "ICAR/TNAU soil fertility classification (N/P/K in kg/ha; pH classes). "
-    "Simplified for demonstration; confirm with a local soil test and extension officer."
+    "TNAU Agritech Portal crop guides + ICAR/TNAU soil fertility classes "
+    "(simplified; confirm with a soil test and extension officer)."
 )
 
 # Simplified nutrient targets by crop (kg/acre, N/P2O5/K2O) for a normal-yield field.
@@ -225,15 +224,15 @@ def plan(body: dict[str, Any], db: Session = Depends(get_db)) -> dict:
     row = FertilizerPlan(
         farm_id=farm.id if farm else None,
         crop_id=crop.id if crop else None,
-        crop_name=crop_name,
-        growth_stage=growth_stage,
+        crop_name=(crop_name or "")[:120],
+        growth_stage=(growth_stage or "")[:60],
         soil_ph=ph,
         nitrogen=n,
         phosphorus=p,
         potassium=k,
         nutrient_status=nutrient_status,
         guidance=guidance,
-        source=SOURCE,
+        source=SOURCE[:200],
         notes=notes,
     )
     db.add(row)

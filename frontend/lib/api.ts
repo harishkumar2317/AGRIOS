@@ -188,7 +188,7 @@ export const diseaseApi = {
     ),
   predict: async (file: File, opts?: { crop_id?: number; farm_id?: number }) => {
     const form = new FormData();
-    form.append("file", file);
+    form.append("image", file);
     if (opts?.crop_id) form.append("crop_id", String(opts.crop_id));
     if (opts?.farm_id) form.append("farm_id", String(opts.farm_id));
     return request<DiseaseScan>("/api/disease/predict", {

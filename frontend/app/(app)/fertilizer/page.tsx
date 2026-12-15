@@ -79,14 +79,14 @@ export default function FertilizerPage() {
   });
 
   async function onSubmit(v: FormValues) {
-    try {
-      const plan = await run.run(v);
-      setResult(plan);
-      toast.success("Fertilizer plan generated");
-      plans.reload();
-    } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : "Could not generate plan");
+    const plan = await run.run(v);
+    if (!plan) {
+      toast.error(run.lastError.current || "Could not generate plan");
+      return;
     }
+    setResult(plan);
+    toast.success("Fertilizer plan generated");
+    plans.reload();
   }
 
   return (

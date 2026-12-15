@@ -68,15 +68,20 @@ export function useMutation<TArgs extends unknown[], TResult>(
 ) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Readable immediately after `await run(...)` (state updates are async).
+  const lastErrorRef = useRef<string | null>(null);
 
   const run = useCallback(
     async (...args: TArgs): Promise<TResult | null> => {
       setPending(true);
       setError(null);
+      lastErrorRef.current = null;
       try {
         return await fn(...args);
       } catch (err) {
-        setError(err instanceof ApiError ? err.message : "Unexpected error");
+        const message = err instanceof ApiError ? err.message : "Unexpected error";
+        lastErrorRef.current = message;
+        setError(message);
         return null;
       } finally {
         setPending(false);
@@ -85,7 +90,7 @@ export function useMutation<TArgs extends unknown[], TResult>(
     [fn],
   );
 
-  return { run, pending, error, setError };
+  return { run, pending, error, setError, lastError: lastErrorRef };
 }
 
 /** Simple debounced value (search boxes). */

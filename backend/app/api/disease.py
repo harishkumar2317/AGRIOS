@@ -82,18 +82,25 @@ def model_status() -> dict:
 
 @router.post("/predict")
 async def predict(
-    image: UploadFile = File(...),
+    image: Optional[UploadFile] = File(default=None),
+    file: Optional[UploadFile] = File(default=None),
     farm_id: Optional[int] = Form(default=None),
     crop_id: Optional[int] = Form(default=None),
     db: Session = Depends(get_db),
 ) -> dict:
     """Classify a leaf image. Returns 503 when the model is not available."""
+    # Accept both multipart field names: `image` (current) and `file` (older clients).
+    upload = image or file
+    if upload is None:
+        raise HTTPException(status_code=422, detail=[{"loc": ["body", "image"], "msg": "Field required", "type": "value_error.missing"}])
+
     farm = _farm_or_404(db, farm_id)
     crop = _crop_or_404(db, crop_id)
     if crop and farm and crop.farm_id != farm.id:
         raise HTTPException(status_code=400, detail="crop_id does not belong to farm_id")
 
-    raw, filename = await validate_image_upload(image)
+    raw = validate_image_upload(upload)
+    filename = upload.filename or "upload.jpg"
 
     # Persist the uploaded file (best effort).
     stored_path = None

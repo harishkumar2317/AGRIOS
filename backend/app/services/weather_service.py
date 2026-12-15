@@ -18,6 +18,8 @@ import datetime as dt
 import json
 import logging
 import math
+import threading
+import time
 from typing import Any, Literal, Optional
 
 import httpx
@@ -197,12 +199,15 @@ class AlertsOut(BaseModel):
 
 # --- HTTP + cache primitives ----------------------------------------------
 def _http_get(url: str, params: dict[str, Any]) -> dict[str, Any]:
-    """Perform a GET against Open-Meteo. Raises on failure.
+    """Perform a GET against Open-Meteo with retry/backoff. Raises on failure.
 
-    Retries once on transient network errors (common on free-tier hosts).
+    Free-tier hosts share egress IPs, so Open-Meteo can answer 429. Retry a
+    few times honouring Retry-After before giving up.
     """
+    retryable = {429, 500, 502, 503, 504}
+    max_attempts = 3
     last_exc: Exception | None = None
-    for attempt in range(2):
+    for attempt in range(1, max_attempts + 1):
         try:
             with httpx.Client(
                 timeout=REQUEST_TIMEOUT,
@@ -210,13 +215,66 @@ def _http_get(url: str, params: dict[str, Any]) -> dict[str, Any]:
                 headers={"User-Agent": "AgriOS/1.0 (+https://agrios-three.vercel.app)"},
             ) as client:
                 response = client.get(url, params=params)
+                if response.status_code in retryable and attempt < max_attempts:
+                    retry_after = response.headers.get("Retry-After")
+                    try:
+                        delay = float(retry_after) if retry_after else 0.0
+                    except ValueError:
+                        delay = 0.0
+                    delay = min(max(delay, 2.0 * attempt), 12.0)
+                    log.warning(
+                        "Open-Meteo HTTP %s (attempt %s/%s), retrying in %.1fs",
+                        response.status_code, attempt, max_attempts, delay,
+                    )
+                    last_exc = httpx.HTTPStatusError(
+                        f"HTTP {response.status_code}", request=response.request, response=response
+                    )
+                    time.sleep(delay)
+                    continue
                 response.raise_for_status()
                 return response.json()
         except Exception as exc:  # pragma: no cover - network dependent
             last_exc = exc
-            log.warning("Open-Meteo request failed (attempt %s/2): %s", attempt + 1, exc)
+            if attempt < max_attempts:
+                delay = min(2.0 * attempt, 8.0)
+                log.warning(
+                    "Open-Meteo request failed (attempt %s/%s): %s - retrying in %.1fs",
+                    attempt, max_attempts, exc, delay,
+                )
+                time.sleep(delay)
     assert last_exc is not None
     raise last_exc
+
+
+# --- In-process dedupe cache ------------------------------------------------
+# A dashboard load fires current + forecast + alerts (alerts re-reads the
+# forecast). Sharing one upstream response per farm/kind for a couple of
+# minutes cuts Open-Meteo calls and the chance of hitting its rate limit.
+_PROCESS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+_PROCESS_GUARD = threading.Lock()
+_PROCESS_TTL = 120.0
+
+
+def _fetch_deduped(key: str, fetch) -> dict[str, Any]:
+    """Return a cached upstream payload or fetch it once across threads."""
+    with _PROCESS_GUARD:
+        hit = _PROCESS_CACHE.get(key)
+        if hit and time.monotonic() - hit[0] <= _PROCESS_TTL:
+            return hit[1]
+        lock = _PROCESS_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        with _PROCESS_GUARD:
+            hit = _PROCESS_CACHE.get(key)
+            if hit and time.monotonic() - hit[0] <= _PROCESS_TTL:
+                return hit[1]
+        data = fetch()
+        with _PROCESS_GUARD:
+            _PROCESS_CACHE[key] = (time.monotonic(), data)
+            if len(_PROCESS_CACHE) > 128:  # prune oldest entries
+                for old_key, _ in sorted(_PROCESS_CACHE.items(), key=lambda kv: kv[1][0])[:64]:
+                    _PROCESS_CACHE.pop(old_key, None)
+        return data
 
 
 def _cache_latest(db: Session, farm_id: int, kind: str) -> Optional[WeatherRecord]:
@@ -370,7 +428,10 @@ def get_current(db: Session, farm: Farm) -> CurrentWeatherOut:
         "forecast_days": 1,
     }
     try:
-        data = _http_get(OPEN_METEO_URL, params)
+        data = _fetch_deduped(
+            f"current:{farm.id}:{farm.latitude}:{farm.longitude}",
+            lambda: _http_get(OPEN_METEO_URL, params),
+        )
         payload = _build_current(farm, data)
     except Exception as exc:
         log.warning("Open-Meteo current fetch failed for farm %s: %s", farm.id, exc)
@@ -482,7 +543,10 @@ def get_forecast(db: Session, farm: Farm, days: int = 7) -> ForecastOut:
         "timezone": "auto",
     }
     try:
-        data = _http_get(OPEN_METEO_URL, params)
+        data = _fetch_deduped(
+            f"forecast:{farm.id}:{farm.latitude}:{farm.longitude}:{days}",
+            lambda: _http_get(OPEN_METEO_URL, params),
+        )
         payload = _build_forecast(farm, data, days)
     except Exception as exc:
         log.warning("Open-Meteo forecast fetch failed for farm %s: %s", farm.id, exc)
