@@ -31,7 +31,7 @@ from app.utils.errors import ApiError
 log = logging.getLogger("agrios.weather")
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
-REQUEST_TIMEOUT = 15.0
+REQUEST_TIMEOUT = 25.0
 SOURCE_LIVE = "Open-Meteo"
 SOURCE_CACHED = "Cached weather data (Open-Meteo unreachable)"
 SERVICE_UNAVAILABLE = (
@@ -197,11 +197,26 @@ class AlertsOut(BaseModel):
 
 # --- HTTP + cache primitives ----------------------------------------------
 def _http_get(url: str, params: dict[str, Any]) -> dict[str, Any]:
-    """Perform a GET against Open-Meteo. Raises `httpx.HTTPError` on failure."""
-    with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True) as client:
-        response = client.get(url, params=params)
-        response.raise_for_status()
-        return response.json()
+    """Perform a GET against Open-Meteo. Raises on failure.
+
+    Retries once on transient network errors (common on free-tier hosts).
+    """
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            with httpx.Client(
+                timeout=REQUEST_TIMEOUT,
+                follow_redirects=True,
+                headers={"User-Agent": "AgriOS/1.0 (+https://agrios-three.vercel.app)"},
+            ) as client:
+                response = client.get(url, params=params)
+                response.raise_for_status()
+                return response.json()
+        except Exception as exc:  # pragma: no cover - network dependent
+            last_exc = exc
+            log.warning("Open-Meteo request failed (attempt %s/2): %s", attempt + 1, exc)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _cache_latest(db: Session, farm_id: int, kind: str) -> Optional[WeatherRecord]:
@@ -367,7 +382,8 @@ def get_current(db: Session, farm: Farm) -> CurrentWeatherOut:
                 "fetched_at", cached.recorded_at.isoformat(timespec="seconds")
             )
             return CurrentWeatherOut.model_validate(stale)
-        raise ApiError(503, SERVICE_UNAVAILABLE) from exc
+        reason = f"{type(exc).__name__}: {exc}".strip()
+        raise ApiError(503, f"{SERVICE_UNAVAILABLE} ({reason})") from exc
 
     _cache_put(db, farm.id, "current", farm, payload)
     return CurrentWeatherOut.model_validate(payload)
@@ -478,7 +494,8 @@ def get_forecast(db: Session, farm: Farm, days: int = 7) -> ForecastOut:
                 "fetched_at", cached.recorded_at.isoformat(timespec="seconds")
             )
             return ForecastOut.model_validate(stale)
-        raise ApiError(503, SERVICE_UNAVAILABLE) from exc
+        reason = f"{type(exc).__name__}: {exc}".strip()
+        raise ApiError(503, f"{SERVICE_UNAVAILABLE} ({reason})") from exc
 
     _cache_put(db, farm.id, "forecast", farm, payload)
     return ForecastOut.model_validate(payload)
