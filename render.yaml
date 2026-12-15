@@ -1,0 +1,44 @@
+# Render Blueprint — AgriOS API + PostgreSQL
+# Docs: https://render.com/docs/infrastructure-as-code
+#
+# Deploy: Render Dashboard → New → Blueprint → connect
+# https://github.com/harishkumar2317/AGRIOS (branch: master).
+services:
+  - type: web
+    runtime: docker
+    name: agrios-api
+    region: singapore # closest Render region to India
+    plan: free # 0.1 CPU / 512 MB — switch to 1c-2g if the disease model needs more RAM
+    dockerfilePath: backend/Dockerfile # relative to the repo root
+    # dockerContext is intentionally omitted: it defaults to the repo root,
+    # which backend/Dockerfile's COPY paths assume.
+    healthCheckPath: /api/health
+    buildFilter: # only rebuild the API when backend code changes
+      paths:
+        - backend/**
+        - render.yaml
+        - .dockerignore
+    envVars:
+      - key: DATABASE_URL # injected connection string (postgres://…, ssl handled by config)
+        fromDatabase:
+          name: agrios-db
+          property: connectionString
+      - key: ENVIRONMENT
+        value: production
+      - key: CORS_ORIGINS # frontend is served from Vercel; no credentials are sent
+        value: "*"
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: MKL_NUM_THREADS
+        value: "1"
+      - key: TOKENIZERS_PARALLELISM
+        value: "false"
+      # Optional — add later in Dashboard → agrios-api → Environment:
+      #   GEMINI_API_KEY    → live Google Gemini answers in the assistant
+      #   DATAGOVIN_API_KEY → live AGMARKNET market prices (else labelled sample)
+
+databases:
+  - name: agrios-db
+    plan: free # 0.1 CPU / 256 MB / 1 GB disk
+    region: singapore # must match the service region
+    postgresMajorVersion: "17" # version the app was tested against

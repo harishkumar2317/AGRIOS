@@ -161,7 +161,54 @@ cd backend  ; python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ---
 
-## 6. Optional API keys
+## 6. Deployment (Vercel + Render)
+
+The repo ships with everything needed to host the two halves separately:
+
+| Piece | Where | Config in repo |
+|-------|-------|----------------|
+| Next.js frontend | **Vercel** (Root Directory = `frontend`) | `frontend/.env.example` |
+| FastAPI backend + PostgreSQL | **Render Blueprint** | `render.yaml`, `backend/Dockerfile`, `.dockerignore` |
+
+### Backend on Render
+
+1. Render Dashboard → **New → Blueprint** → connect
+   <https://github.com/harishkumar2317/AGRIOS> (branch `master`).
+2. Render reads [`render.yaml`](render.yaml) and provisions:
+   * **`agrios-api`** — Docker web service, Singapore, health check `/api/health`
+   * **`agrios-db`** — free Postgres 17, injected as `DATABASE_URL`
+3. On every start the container runs `alembic upgrade head` + `scripts/seed.py`
+   (idempotent upserts), so the demo farm exists on the very first boot.
+4. Note the service URL: `https://agrios-api.onrender.com`.
+
+Optional later (Dashboard → agrios-api → Environment): `GEMINI_API_KEY`,
+`DATAGOVIN_API_KEY`.
+
+### Frontend on Vercel
+
+1. Vercel → **New Project** → import the repo.
+2. **Root Directory**: `frontend` · Framework preset: **Next.js**.
+3. Environment variable — either name works:
+   * `NEXT_PUBLIC_API_URL` **or** `NEXT_PUBLIC_API_BASE_URL`
+     = `https://agrios-api.onrender.com`
+4. **Deploy**.
+
+> `NEXT_PUBLIC_*` values are inlined at **build** time — change them only by
+> redeploying. With neither set, the UI falls back to `http://localhost:8000`.
+
+### Free-plan notes
+
+* Render free web services sleep after ~15 min idle; the first request after
+  idle takes 30–60 s (cold start), then everything is fast again.
+* The disease model loads lazily on the first scan. The free instance has
+  512 MB RAM — if a scan ever gets killed, upgrade `agrios-api` to `1c-2g`
+  in the dashboard (one click, no code change). Everything else is unaffected.
+* Market prices stay labelled **Sample** until `DATAGOVIN_API_KEY` is set;
+  the assistant shows **Local rules engine** until `GEMINI_API_KEY` is set.
+
+---
+
+## 7. Optional API keys
 
 Everything works without keys; each one just upgrades a labelled fallback to live data.
 
@@ -194,7 +241,7 @@ the UI shows a **model-not-configured** state instead of inventing a prediction.
 
 ---
 
-## 7. Tests
+## 8. Tests
 
 ```powershell
 cd backend
@@ -211,7 +258,7 @@ npm run build                       # production build
 
 ---
 
-## 8. API overview
+## 9. API overview
 
 Base URL `http://localhost:8000`, full interactive docs at `/docs`, machine-readable schema
 at `/openapi.json`. The complete endpoint contract lives in
@@ -238,7 +285,7 @@ IP; responses carry `nosniff` / `X-Frame-Options` / `Referrer-Policy` headers.
 
 ---
 
-## 9. How the multi-agent assistant works
+## 10. How the multi-agent assistant works
 
 ```
 question → intent detection (keyword/regex, EN+TA, optional Gemini refinement)
@@ -254,7 +301,7 @@ Every response lists the agents used and the exact data references it relied on.
 
 ---
 
-## 10. Security notes
+## 11. Security notes
 
 * No auth yet — **every endpoint is intentionally public** for demonstration.
 * All secrets read from environment variables; nothing sensitive is bundled into the client.

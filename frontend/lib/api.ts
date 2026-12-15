@@ -41,8 +41,15 @@ import type {
   WeatherAlerts,
 } from "./types";
 
-export const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
+// Base URL of the FastAPI backend. Both names are accepted so the same build
+// works locally (`NEXT_PUBLIC_API_URL`) and on Vercel (`NEXT_PUBLIC_API_BASE_URL`).
+// Inlined at build time by Next.js (NEXT_PUBLIC_* prefix).
+const rawApiBase =
+  process.env.NEXT_PUBLIC_API_URL ||
+  process.env.NEXT_PUBLIC_API_BASE_URL ||
+  "http://localhost:8000";
+
+export const API_BASE = rawApiBase.replace(/\/$/, "");
 
 export class ApiError extends Error {
   status: number;

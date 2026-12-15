@@ -6,6 +6,7 @@ Nothing secret is ever exposed to the frontend.
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -62,9 +63,30 @@ class Settings(BaseSettings):
     # --- CORS ---
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _normalize_database_url(cls, value: str) -> str:
+        """Make hosted database URLs (Render, Heroku, …) usable as-is.
+
+        * ``postgres://`` / bare ``postgresql://`` → ``postgresql+psycopg2://``
+          (SQLAlchemy only loads the psycopg2 dialect by that name).
+        * Render Postgres requires SSL from outside its network — append
+          ``sslmode=require`` when the URL doesn't say otherwise.
+        """
+        if not isinstance(value, str) or "://" not in value:
+            return value
+        scheme, sep, rest = value.partition("://")
+        if scheme in ("postgres", "postgresql"):
+            value = f"postgresql+psycopg2{sep}{rest}"
+        if "onrender.com" in value and "sslmode=" not in value:
+            value += ("&" if "?" in value else "?") + "sslmode=require"
+        return value
+
     @property
     def cors_origin_list(self) -> list[str]:
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        # A single "*" allows any origin (safe here: no cookies/credentials).
+        return ["*"] if "*" in origins else origins
 
     @property
     def gemini_configured(self) -> bool:
